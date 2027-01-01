@@ -1,0 +1,46 @@
+name: Render contribution run
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["contrib-run/**", ".github/workflows/contrib-run.yml"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: contrib-run
+  cancel-in-progress: true
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq webp
+      - run: npm ci
+        working-directory: contrib-run
+      - run: node render.mjs
+        working-directory: contrib-run
+        env:
+          GITHUB_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          GITHUB_USER: ${{ github.repository_owner }}
+      # The output branch always holds a single commit, so daily renders never bloat the repository.
+      - name: Publish to the output branch
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          mkdir "$RUNNER_TEMP/out" && cd "$RUNNER_TEMP/out"
+          cp "$GITHUB_WORKSPACE"/contrib-run/dist/contrib-run.webp "$GITHUB_WORKSPACE"/contrib-run/dist/contrib-run-still.png .
+          git init -q -b output
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+          git add . && git commit -qm "Render contribution run"
+          git push -qf "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.git" output

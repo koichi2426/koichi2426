@@ -1,0 +1,11 @@
+{
+  "name": "contrib-run",
+  "private": true,
+  "type": "module",
+  "scripts": { "render": "node render.mjs" },
+  "dependencies": {
+    "@fontsource/m-plus-rounded-1c": "^5.0.0",
+    "puppeteer-core": "26.3.0",
+    "three": "0.188.0"
+  }
+}
