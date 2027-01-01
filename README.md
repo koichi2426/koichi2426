@@ -1,5 +1,3 @@
-## Profile
-
 <p align="center">
   <a href="https://www.wantedly.com/id/koichi_eng"><picture><source media="(prefers-color-scheme: dark)" srcset="cards/career-dark.svg"><img src="cards/career-light.svg" width="274" alt="Career: 経歴・展望 (Wantedly)"></picture></a>
   <a href="https://protopedia.net/prototyper/ko2426"><picture><source media="(prefers-color-scheme: dark)" srcset="cards/works-dark.svg"><img src="cards/works-light.svg" width="274" alt="Works: 制作物・実績 (ProtoPedia)"></picture></a>

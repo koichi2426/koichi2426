@@ -5,26 +5,33 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import puppeteer from 'puppeteer-core';
+import { fetchStack } from './stack.mjs';
 
 const ROOT = import.meta.dirname, DIST = join(ROOT, 'dist'), FRAMES = join(DIST, 'frames');
-const FPS = 25, QUALITY = process.env.QUALITY ?? '68';
+const FPS = 25, QUALITY = process.env.QUALITY ?? '50';
 const { GITHUB_TOKEN, GITHUB_USER } = process.env;
 if (!GITHUB_TOKEN || !GITHUB_USER) throw new Error('GITHUB_TOKEN and GITHUB_USER are required');
 
-const res = await fetch('https://api.github.com/graphql', {
-  method: 'POST',
-  headers: { authorization: `bearer ${GITHUB_TOKEN}`, 'content-type': 'application/json' },
-  body: JSON.stringify({
-    query: 'query($u:String!){user(login:$u){contributionsCollection{contributionCalendar{totalContributions weeks{contributionDays{date weekday contributionCount contributionLevel}}}}}}',
-    variables: { u: GITHUB_USER },
-  }),
-});
-const json = await res.json();
-const calendar = json.data?.user?.contributionsCollection?.contributionCalendar;
-if (!calendar) throw new Error(`GitHub API ${res.status}: ${JSON.stringify(json.errors ?? json)}`);
+async function gql(query, variables) {
+  const res = await fetch('https://api.github.com/graphql', {
+    method: 'POST',
+    headers: { authorization: `bearer ${GITHUB_TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ query, variables }),
+  });
+  const json = await res.json();
+  if (!json.data?.user && !json.data?.node) throw new Error(`GitHub API ${res.status}: ${json.errors?.map(e => e.type).join() ?? json.message}`);
+  return json.data;
+}
+const [{ user }, stack] = await Promise.all([
+  gql('query($u:String!){user(login:$u){contributionsCollection{contributionCalendar{totalContributions weeks{contributionDays{date weekday contributionCount contributionLevel}}}}}}', { u: GITHUB_USER }),
+  fetchStack(gql, GITHUB_USER),
+]);
+const calendar = user.contributionsCollection.contributionCalendar;
+console.log(`${stack.repositories} repositories; ${stack.languages.slice(0, 8).map(l => `${l.name} ${(l.share * 100).toFixed(1)}%`).join(', ')}; ${stack.tech.map(t => t.name).join(', ')}`);
 await rm(FRAMES, { recursive: true, force: true });
 await mkdir(FRAMES, { recursive: true });
 await writeFile(join(DIST, 'calendar.json'), JSON.stringify(calendar));
+await writeFile(join(DIST, 'stack.json'), JSON.stringify(stack));
 
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json', '.css': 'text/css', '.woff2': 'font/woff2', '.woff': 'font/woff' };
 const server = createServer(async (req, rep) => {
