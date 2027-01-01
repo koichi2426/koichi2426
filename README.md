@@ -9,7 +9,7 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/koichi2426/koichi2426/output/contrib-run-still.png?v=2">
-    <img src="https://raw.githubusercontent.com/koichi2426/koichi2426/output/contrib-run.webp?v=2" width="840" alt="A first-person sprint up and down my GitHub contribution graph, with a live aerial view of the whole year">
+    <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/koichi2426/koichi2426/output/contrib-run-still.png">
+    <img src="https://raw.githubusercontent.com/koichi2426/koichi2426/output/contrib-run.webp" width="840" alt="A first-person sprint up and down my GitHub contribution graph, with a live aerial view of the whole year">
   </picture>
 </p>
