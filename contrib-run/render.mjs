@@ -11,7 +11,7 @@ import puppeteer from 'puppeteer-core';
 import { fetchStack } from './stack.mjs';
 
 const ROOT = import.meta.dirname, DIST = join(ROOT, 'dist');
-const FPS = 25, QUALITY = { desktop: '42', mobile: '30' };
+const FPS = 25, QUALITY = { desktop: '20', mobile: '20' };
 const [stage, variant = 'desktop', arg] = process.argv.slice(2);
 if (!QUALITY[variant]) throw new Error(`unknown variant ${variant}`);
 const FRAMES = join(DIST, `frames-${variant}`), suffix = variant === 'desktop' ? '' : `-${variant}`;
@@ -84,5 +84,6 @@ else if (stage === 'encode') {
   const files = (await readdir(FRAMES)).filter(f => f.endsWith('.png')).sort(), total = +await readFile(join(FRAMES, 'total'), 'utf8');
   const wanted = Array.from({ length: total }, (_, f) => `${String(f).padStart(4, '0')}.png`), missing = wanted.filter(f => !files.includes(f));
   if (missing.length) throw new Error(`${missing.length} of ${total} ${variant} frames are missing`);
-  execFileSync('img2webp', ['-loop', '0', '-lossy', '-q', process.env.QUALITY ?? QUALITY[variant], '-m', '4', '-d', String(1000 / FPS), ...wanted.map(f => join(FRAMES, f)), '-o', join(DIST, `contrib-run${suffix}.webp`)], { stdio: 'inherit' });
+  // Every frame is a keyframe: otherwise "nearly unchanged" pixels are reused, and slow fades leave stale blocks behind.
+  execFileSync('img2webp', ['-loop', '0', '-kmin', '0', '-kmax', '1', '-lossy', '-q', process.env.QUALITY ?? QUALITY[variant], '-m', '4', '-d', String(1000 / FPS), ...wanted.map(f => join(FRAMES, f)), '-o', join(DIST, `contrib-run${suffix}.webp`)], { stdio: 'inherit' });
 } else throw new Error('stage must be fetch, render, encode or stills');
