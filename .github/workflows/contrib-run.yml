@@ -9,37 +9,82 @@ on:
     paths: ["contrib-run/**", ".github/workflows/contrib-run.yml"]
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
 
 concurrency:
   group: contrib-run
   cancel-in-progress: true
 
+defaults:
+  run:
+    working-directory: contrib-run
+
 jobs:
-  render:
+  data:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq webp
+        with: { node-version: 22 }
       - run: npm ci
-        working-directory: contrib-run
-      - run: node render.mjs
-        working-directory: contrib-run
+      - run: node render.mjs fetch
         env:
           GITHUB_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
           GITHUB_USER: ${{ github.repository_owner }}
+      - uses: actions/upload-artifact@v4
+        with: { name: data, path: contrib-run/dist/*.json, retention-days: 1 }
+
+  # Software rendering is slow, so each clip is split across three machines.
+  render:
+    needs: data
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        variant: [desktop, mobile]
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with: { name: data, path: contrib-run/dist }
+      - run: node render.mjs render ${{ matrix.variant }} ${{ matrix.shard }}/3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frames-${{ matrix.variant }}-${{ matrix.shard }}
+          path: |
+            contrib-run/dist/frames-*
+            contrib-run/dist/*-still.png
+            contrib-run/dist/calendar.json
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: render
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq webp
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with: { pattern: frames-*, path: contrib-run/dist, merge-multiple: true }
+      - run: node render.mjs encode desktop & node render.mjs encode mobile & wait -n && wait -n
       # The output branch always holds a single commit, so daily renders never bloat the repository.
       - name: Publish to the output branch
         env:
           TOKEN: ${{ github.token }}
         run: |
-          mkdir "$RUNNER_TEMP/out" && cd "$RUNNER_TEMP/out"
-          cp "$GITHUB_WORKSPACE"/contrib-run/dist/contrib-run.webp "$GITHUB_WORKSPACE"/contrib-run/dist/contrib-run-still.png .
+          mkdir "$RUNNER_TEMP/out"
+          cp dist/contrib-run.webp dist/contrib-run-still.png dist/contrib-run-mobile.webp dist/contrib-run-mobile-still.png "$RUNNER_TEMP/out"
+          cd "$RUNNER_TEMP/out"
           git init -q -b output
           git config user.name github-actions
           git config user.email github-actions@github.com

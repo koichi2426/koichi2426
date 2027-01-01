@@ -2,10 +2,12 @@
 // Everything is a pure function of time, so the clip renders deterministically.
 import * as THREE from 'three';
 
-const W = 960, H = 540, STRIP = 158;
+// Desktop is 16:9. Phones get their own portrait framing with larger type instead of a shrunken copy.
+const MOBILE = new URLSearchParams(location.search).get('variant') === 'mobile';
+const [W, H, STRIP] = MOBILE ? [540, 720, 112] : [960, 540, 158];
 const LAYER = 0.25; // one stair step
 const GREENS = ['#9be9a8', '#40c463', '#30a14e', '#216e39']; // GitHub's four greens
-const T = { dive: 1.5, run: 2.7, launch: 10.9, land: 12.7, end: 15.2 };
+const T = { dive: 1.5, run: 2.7, launch: 12.1, land: 14.1, end: 17 };
 
 const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
 const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
@@ -27,9 +29,12 @@ cal.weeks.forEach((w, x) => w.contributionDays.forEach(d => {
   const layers = n ? Math.max(1, Math.round(unit * Math.sqrt(n) / LAYER)) : 0;
   // Coloured by height, not GitHub's quartiles: one huge day would turn the rest of the year pale.
   const level = n ? Math.min(3, Math.floor(Math.sqrt(n / best) * 5.2)) : -1;
-  const c = { x, z: d.weekday, n, h: layers * LAYER, layers, level };
+  const c = { x, z: d.weekday, n, h: layers * LAYER, layers, level, date: d.date };
   grid[x][d.weekday] = c; cells.push(c);
 }));
+let streak = { days: 0 }; // longest run of days with at least one contribution
+for (let i = 0, from = 0; i <= cells.length; i++) if (!cells[i]?.n) { if (i - from > streak.days) streak = { days: i - from, a: cells[from].x, b: cells[i - 1].x }; from = i + 1; }
+const inStreak = s => (streak.days < 7 ? 0 : smooth(streak.a - 0.5, streak.a + 1, s) * (1 - smooth(streak.b - 1, streak.b + 0.5, s)));
 const weekTotals = []; let acc = 0;
 for (const w of cal.weeks) { acc += w.contributionDays.reduce((s, d) => s + d.contributionCount, 0); weekTotals.push(acc); }
 
@@ -112,7 +117,7 @@ const world = new THREE.Group(); // grid units, centred
 world.position.set(-(N - 1) / 2, 0, -3);
 scene.add(world);
 
-scene.add(new THREE.HemisphereLight('#dff4ff', '#8fb37a', 1.9));
+const hemi = new THREE.HemisphereLight('#dff4ff', '#8fb37a', 1.9); scene.add(hemi);
 const sun = new THREE.DirectionalLight('#fff0cf', 2.9);
 sun.position.set(-22, 30, 20);
 sun.castShadow = true;
@@ -159,7 +164,10 @@ const islandGeo = slab(N + 5.5, 11.5, 4, 0.72), islandW = N + 5.5;
 // blocks: one slab per stair step
 const dummy = new THREE.Object3D(), col = new THREE.Color();
 const nLayers = cells.reduce((s, c) => s + Math.max(1, c.layers), 0);
-const blocks = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), lambert('#fff'), nLayers);
+const glow = { value: 0 }; // after dark the grass itself glows, so the year stays readable
+const grassMat = lambert('#fff');
+grassMat.onBeforeCompile = sh => { sh.uniforms.uGlow = glow; sh.fragmentShader = 'uniform float uGlow;\n' + sh.fragmentShader.replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ntotalEmissiveRadiance += vColor.rgb * uGlow;'); };
+const blocks = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), grassMat, nLayers);
 blocks.castShadow = blocks.receiveShadow = true; blocks.frustumCulled = false;
 let k = 0;
 for (const c of cells) {
@@ -207,17 +215,40 @@ litter.forEach(([x, y, z, a, b, c, ry, color], i) => {
   dummy.position.set(x, y, z); dummy.scale.set(a, b, c); dummy.rotation.set(0, ry, 0); dummy.updateMatrix(); bits.setMatrixAt(i, dummy.matrix); bits.setColorAt(i, col.set(color));
 });
 world.add(bits);
+const isCap = litter.map(l => l[7] === '#ffffff' && l[4] === 0.07);
 
+// Seen from the air the blocks stretch and a wave runs from January to December.
+const tall = [blocks, blades, bits];
+function stretch(airy, t) {
+  const front = lerp(-8, N + 8, (t - T.land - 0.1) / (T.end - T.land - 0.5)), wave = x => (t > T.land ? 0.55 * Math.exp(-(((x - front) / 2.6) ** 2)) : 0);
+  const k = Array.from({ length: N }, (_, x) => 1 + 0.75 * airy + wave(x));
+  for (const m of tall) {
+    const e = m.instanceMatrix.array; m.userData.base ??= e.slice(); const b = m.userData.base;
+    for (let i = 0; i < m.count; i++) {
+      const o = i * 16, q = k[clamp(Math.round(b[o + 12]), 0, N - 1)], y = b[o + 13];
+      e[o + 13] = y > 0 ? y * q : y; if (m !== blades && y > 0) e[o + 5] = b[o + 5] * q;
+      if (m === bits && isCap[i]) { const h = y - 0.035; e[o + 13] = h * q + 0.035 - airy * 0.12; e[o + 5] = b[o + 5]; }
+    }
+    m.instanceMatrix.needsUpdate = true;
+  }
+  return 1 + 0.75 * airy;
+}
+
+const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
 const ball = new THREE.IcosahedronGeometry(1, 1), BARK = lambert('#7a5238'), SNOW = lambert('#ffffff'), pick = a => a[Math.floor(rnd() * a.length)];
 const mats = list => list.map(c => lambert(c, { flatShading: true }));
 const SAKURA = mats(['#ffb3cc', '#ff9fc0', '#ffc9da']), MAPLE = mats(['#e14b2b', '#f28a1e', '#f7bd33', '#c43a22']), PINE = lambert('#2f6b4f', { flatShading: true }), PALM = lambert('#2fa257', { flatShading: true, side: THREE.DoubleSide });
-function tree(q, size) {
+function tree(q, size, xmas = false) {
   const g = new THREE.Group();
   if (q === WINTER) {
     mesh(new THREE.CylinderGeometry(0.1, 0.13, 0.5, 6), BARK, 0, 0.25, 0, g);
     for (let i = 0; i < 3; i++) {
       mesh(new THREE.ConeGeometry(0.78 - i * 0.18, 0.95, 7), PINE, 0, 0.8 + i * 0.52, 0, g);
       mesh(new THREE.ConeGeometry(0.52 - i * 0.12, 0.64, 7), SNOW, 0, 0.99 + i * 0.52, 0, g);
+    }
+    if (xmas) {
+      mesh(new THREE.OctahedronGeometry(0.15), new THREE.MeshBasicMaterial({ color: '#ffd83d' }), 0, 2.5, 0, g);
+      for (let i = 0; i < 16; i++) { const a = i * 2.4, v = i / 16; mesh(ball, new THREE.MeshBasicMaterial({ color: ['#ff4d4d', '#ffd83d', '#4dc3ff', '#ff8ad4'][i % 4] }), Math.cos(a) * (0.74 - v * 0.55), 0.5 + v * 1.6, Math.sin(a) * (0.74 - v * 0.55), g).scale.setScalar(0.065); }
     }
   } else if (q === SUMMER) {
     for (let i = 0; i < 4; i++) { const t = mesh(new THREE.CylinderGeometry(0.085, 0.11, 0.62, 6), BARK, i * i * 0.045, 0.28 + i * 0.55, 0, g); t.rotation.z = -i * 0.09; }
@@ -235,9 +266,21 @@ function tree(q, size) {
   }
   g.scale.setScalar(size); g.rotation.y = rnd() * 6; return g;
 }
-function prop(q) {
+function prop(q, month, i) {
   const g = new THREE.Group();
-  if (q === WINTER) { // snowman
+  if (month === 11 && i % 4 === 1) { // presents
+    for (const [x, z, k, c, b] of [[0, 0, 0.5, '#e23d3d', '#ffd83d'], [0.55, 0.15, 0.36, '#2f8f5b', '#ffffff'], [-0.45, 0.2, 0.3, '#3f7fe0', '#ffd83d']]) {
+      mesh(box(k, k, k), lambert(c), x, k / 2, z, g); mesh(box(k * 1.03, k * 1.03, k * 0.2), lambert(b), x, k / 2, z, g); mesh(box(k * 0.2, k * 1.03, k * 1.03), lambert(b), x, k / 2, z, g);
+    }
+  } else if (month === 9) { // jack-o'-lantern and a ghost, facing the runner
+    mesh(new THREE.SphereGeometry(0.5, 10, 8), lambert('#f0801e', { flatShading: true }), 0, 0.42, 0, g).scale.y = 0.85;
+    mesh(new THREE.CylinderGeometry(0.05, 0.07, 0.2, 5), PALM, 0, 0.9, 0, g);
+    const face = new THREE.MeshBasicMaterial({ color: '#ffe14d' });
+    for (const z of [-0.18, 0.18]) mesh(new THREE.ConeGeometry(0.1, 0.16, 3), face, -0.44, 0.52, z, g);
+    mesh(box(0.06, 0.09, 0.4), face, -0.47, 0.28, 0, g);
+    mesh(new THREE.CapsuleGeometry(0.26, 0.5, 5, 12), lambert('#fff', { emissive: '#aab8ff', emissiveIntensity: 0.4 }), 0.3, 1.35, 0.55, g);
+    for (const z of [0.46, 0.64]) mesh(ball, lambert('#2b3440'), 0.06, 1.55, z, g).scale.setScalar(0.045);
+  } else if (q === WINTER) { // snowman
     for (const [y, k] of [[0.3, 0.36], [0.78, 0.26], [1.14, 0.19]]) mesh(new THREE.SphereGeometry(k, 14, 10), SNOW, 0, y, 0, g);
     mesh(new THREE.ConeGeometry(0.045, 0.24, 6).rotateZ(Math.PI / 2), lambert('#ff8a2b'), -0.27, 1.14, 0, g);
     mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.07, 12), lambert('#e23d3d'), 0, 0.98, 0, g);
@@ -256,11 +299,13 @@ function prop(q) {
   }
   return g;
 }
+const frontRow = [];
 const near = (x, rows) => { let m = 0, n = 0; for (let d = -1; d <= 1; d++) for (const z of rows) { m += height(Math.round(x) + d, z); n++; } return m / n; };
 for (let x = -0.5, i = 0; x < N; x += 2.15, i++) { // trees grow with the blocks beside them, so they stay in view
-  const t = tree(seasonAt(x), 0.95 + rnd() * 0.3 + near(x, [0, 1, 2]) * 0.3); t.position.set(x + (rnd() - 0.5) * 0.6, -0.12, -1.75 - rnd() * 0.3); world.add(t);
-  const front = i % 2 ? prop(seasonAt(x)) : tree(seasonAt(x), 0.8 + rnd() * 0.2 + near(x, [4, 5, 6]) * 0.3); front.position.set(x, -0.12, 7.6 + rnd() * 0.35); world.add(front);
-  if (i % 2 === 0) front.traverse(o => o.layers.set(3)); // these would cover the calendar in the aerial strip
+  const t = tree(seasonAt(x), 0.95 + rnd() * 0.3 + near(x, [0, 1, 2]) * 0.3, Math.floor(monthAt(x)) === 11); t.position.set(x + (rnd() - 0.5) * 0.6, -0.12, -1.75 - rnd() * 0.3); world.add(t);
+  const month = Math.floor(monthAt(x)), isProp = i % 2 || month === 9;
+  const front = isProp ? prop(seasonAt(x), month, i) : tree(seasonAt(x), 0.8 + rnd() * 0.2 + near(x, [4, 5, 6]) * 0.3, month === 11); if (isProp && (month === 9 || month === 11)) front.scale.setScalar(1 + near(x, [4, 5, 6]) * 0.35); front.position.set(x, -0.12, 7.6 + rnd() * 0.35); world.add(front); frontRow.push([front, front.scale.x]);
+  if (!isProp || month === 9) front.traverse(o => o.layers.set(3)); // these would cover the calendar in the aerial strip
 }
 
 // falling snow, petals and leaves; a whole number of falls per loop keeps the seam invisible
@@ -272,18 +317,54 @@ while (flakes.length < 1500) {
 const air = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial(), flakes.length);
 air.frustumCulled = false; air.layers.set(3); flakes.forEach((f, i) => air.setColorAt(i, col.set(f.c))); world.add(air);
 function weather(t) {
-  const w = 2 * Math.PI * t / T.end;
+  const w = 2 * Math.PI * t / T.end, thin = 1 - 0.45 * airyAt(t);
   flakes.forEach((f, i) => {
     dummy.position.set(f.x + Math.sin(w * 4 + f.p) * 0.35, (1 - (f.y + f.n * t / T.end) % 1) * AIR, f.z + Math.cos(w * 3 + f.p) * 0.35);
-    dummy.rotation.set(w * 5 + f.p, w * 4, f.p); dummy.scale.set(f.size, f.q === WINTER ? f.size : 0.012, f.size); dummy.updateMatrix(); air.setMatrixAt(i, dummy.matrix);
+    dummy.rotation.set(w * 5 + f.p, w * 4, f.p); dummy.scale.set(f.size * thin, f.q === WINTER ? f.size * thin : 0.012, f.size * thin); dummy.updateMatrix(); air.setMatrixAt(i, dummy.matrix);
   });
   air.instanceMatrix.needsUpdate = true;
 }
+// ---------- time of day: dawn -> noon -> sunset -> night over the run; the sun comes back up before the loop ----------
 const SKY_LO = HORIZON.clone(), SKY_HI = new THREE.Color('#3aa0e8');
-function light(t, s) { // the sky follows the season while running, and is neutral from the air
-  const k = smooth(T.run - 0.5, T.run, t) * (1 - smooth(T.launch, T.launch + 0.7, t));
-  sky.material.uniforms.lo.value.copy(SKY_LO).lerp(skyAt(skyLo, s), k); sky.material.uniforms.hi.value.copy(SKY_HI).lerp(skyAt(skyHi, s), k);
-  scene.fog.color.copy(sky.material.uniforms.lo.value);
+const [DAWN_LO, DAWN_HI, DUSK_LO, DUSK_HI, NIGHT_LO, NIGHT_HI] = colors(['#ffd9b8', '#7fb0e6', '#ff9152', '#5b55ad', '#3a4677', '#0a1030']);
+const [SUN_DAY, SUN_LOW, SUN_MOON, HEMI_DAY, HEMI_NIGHT, SOIL_DAY, SOIL_NIGHT] = colors(['#fff0cf', '#ffab6b', '#c9d3f5', '#dff4ff', '#8492c2', '#8fb37a', '#39436b']);
+const [SEA_DAY, SEA_NIGHT] = colors(['#1f9bd1', '#1c4f80']);
+function dayPhase(t) {
+  if (t < T.run) return { night: 0, dusk: 0, dawn: smooth(T.run - 0.6, T.run, t) };
+  if (t < T.launch) { const u = (progress(t) - S0) / (S1 - S0); return { night: smooth(0.76, 0.93, u), dusk: smooth(0.55, 0.74, u) * (1 - smooth(0.84, 0.95, u)), dawn: 1 - smooth(0.06, 0.28, u) }; }
+  const u = (t - T.land) / (T.end - T.land);
+  return { night: 1 - smooth(0.12, 0.42, u), dusk: smooth(0.1, 0.28, u) * (1 - smooth(0.3, 0.58, u)), dawn: 0 };
+}
+const stars = (() => {
+  const pos = []; for (let i = 0; i < 700; i++) { const a = rnd() * 6.283, y = 0.03 + rnd() * 0.95, q = Math.sqrt(1 - y * y); pos.push(Math.cos(a) * q * 380, y * 380, Math.sin(a) * q * 380); }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  const m = new THREE.Points(g, new THREE.PointsMaterial({ color: '#fff', size: 2.2, sizeAttenuation: false, transparent: true, fog: false, depthWrite: false })); m.frustumCulled = false; sky.add(m); return m;
+})();
+const moon = new THREE.Mesh(new THREE.SphereGeometry(20, 32, 20), new THREE.MeshBasicMaterial({ color: '#fff6d6', transparent: true, fog: false })); moon.position.set(330, 130, -105); sky.add(moon);
+
+// lit windows in the towers and lights in the trees, on after sunset
+const lamps = [];
+for (const c of cells) for (let l = 1; l < c.layers; l++) for (const f of [0, 1, 2]) if (rnd() < 0.34) {
+  const o = (rnd() - 0.5) * 0.5, y = (l + 0.5) * LAYER; lamps.push(f === 0 ? [c.x - 0.455, y, c.z + o, 0.02, 0.13, 0.11] : [c.x + o, y, c.z + (f === 1 ? 0.455 : -0.455), 0.11, 0.13, 0.02]);
+}
+const lampMat = new THREE.MeshBasicMaterial({ transparent: true });
+const lampMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), lampMat, Math.max(1, lamps.length)); lampMesh.frustumCulled = false; world.add(lampMesh);
+tall.push(lampMesh);
+lamps.forEach(([x, y, z, a, b, c], i) => { dummy.position.set(x, y, z); dummy.rotation.set(0, 0, 0); dummy.scale.set(a, b, c); dummy.updateMatrix(); lampMesh.setMatrixAt(i, dummy.matrix); lampMesh.setColorAt(i, col.set(pick(['#ffd56b', '#ffe9a8', '#ffb84d']))); });
+
+function light(t, s) { // the sky follows the season and the hour while running, and is neutral from the air by day
+  const k = smooth(T.run - 0.5, T.run, t) * (1 - smooth(T.launch, T.launch + 0.7, t)), { night, dusk, dawn } = dayPhase(t);
+  const lo = sky.material.uniforms.lo.value, hi = sky.material.uniforms.hi.value;
+  lo.copy(SKY_LO).lerp(skyAt(skyLo, s), k).lerp(DAWN_LO, dawn * 0.8).lerp(DUSK_LO, dusk).lerp(NIGHT_LO, night);
+  hi.copy(SKY_HI).lerp(skyAt(skyHi, s), k).lerp(DAWN_HI, dawn * 0.6).lerp(DUSK_HI, dusk * 0.9).lerp(NIGHT_HI, night);
+  scene.fog.color.copy(lo);
+  sun.color.copy(SUN_DAY).lerp(SUN_LOW, Math.max(dusk, dawn * 0.5)).lerp(SUN_MOON, night); sun.intensity = lerp(2.9, 1.15, night);
+  hemi.color.copy(HEMI_DAY).lerp(HEMI_NIGHT, night); hemi.groundColor.copy(SOIL_DAY).lerp(SOIL_NIGHT, night); hemi.intensity = lerp(1.9, 1.25, night);
+  glow.value = 0.34 * night; sea.material.color.copy(SEA_DAY).lerp(SEA_NIGHT, night);
+  white.emissiveIntensity = lerp(0.35, 0.06, night);
+  stars.material.opacity = moon.material.opacity = night; stars.visible = moon.visible = night > 0.01;
+  lampMat.opacity = smooth(0.25, 0.7, night); lampMesh.visible = lampMat.opacity > 0.01;
+  for (const b of balloons) b.userData.skin.emissiveIntensity = lerp(0.18, 0.42, night);
 }
 
 // flag on the best day
@@ -331,32 +412,32 @@ const balloons = languages.map((l, i) => {
   const geo = new THREE.LatheGeometry(profile.reverse(), 24).toNonIndexed(), n = geo.attributes.position.count, rgb = new Float32Array(n * 3);
   for (let v = 0; v < n; v++) (Math.floor(Math.floor(v / (16 * 6)) / 3) % 2 ? stripe : c).toArray(rgb, v * 3);
   geo.setAttribute('color', new THREE.BufferAttribute(rgb, 3));
-  mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide, emissive: c, emissiveIntensity: 0.18 }), 0, 0, 0, g);
+  const skin = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide, emissive: c, emissiveIntensity: 0.18 }); mesh(geo, skin, 0, 0, 0, g);
   mesh(new THREE.BoxGeometry(0.5, 0.36, 0.5), lambert('#a8703a'), 0, -r * 1.3 - 0.75, 0, g);
   for (const [x, z] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) mesh(new THREE.CylinderGeometry(0.015, 0.015, 0.7, 3), lambert('#6b4a2a'), x * 0.2, -r * 1.3 - 0.3, z * 0.2, g);
   const sign = new THREE.Sprite(new THREE.SpriteMaterial({ map: textTexture([{ text: l.name, size: 76, y: 0.36 }, { text: pct(l.share), size: 46, y: 0.77 }], { w: 384, h: 168, bg: '#fff', fg: '#0c3a54', radius: 34 }), fog: false }));
-  const sw = 1.9 + r * 0.55; sign.scale.set(sw, sw * 168 / 384, 1); sign.position.set(0, 0, 0); sign.renderOrder = 2; sign.material.depthTest = true;
-  g.userData = { sign, r, x: lerp(7, N + 3, languages.length > 1 ? i / (languages.length - 1) : 0), z: 3 + side * (7.2 + r), y: 3.9 + r * 0.8 + (i % 3) * 0.6, i };
+  const sw = 1.9 + r * 0.55; sign.userData.w = sw; sign.position.set(0, 0, 0); sign.renderOrder = 2; sign.material.depthTest = true;
+  g.userData = { sign, r, skin, x: lerp(7, N + 3, languages.length > 1 ? i / (languages.length - 1) : 0), z: 3 + side * (7.2 + r), y: 3.9 + r * 0.8 + (i % 3) * 0.6, i };
   g.add(sign); mainOnly(g); world.add(g); return g;
 });
 
 const tech = stack.tech.slice(0, 9);
+const gates = [];
 const GATE = ['#ff5a3c', '#1f6fd1', '#ffb020'];
 tech.forEach((t, i) => {
   const s = lerp(4.5, N - 5.5, tech.length > 1 ? i / (tech.length - 1) : 0), g = new THREE.Group();
   const y = at(eyeLine, s), z = at(lane, s), color = GATE[i % 3], W2 = 1.75, top = 2.3;
   g.position.set(s, y, z); g.rotation.y = -Math.atan2(at(lane, s + 0.5) - at(lane, s - 1.5), 2);
-  for (const k of [-1, 1]) mesh(new THREE.CylinderGeometry(0.07, 0.07, top + 6, 8), lambert('#fff'), 0, (top - 6) / 2, k * W2, g);
+  for (const k of [-1, 1]) mesh(new THREE.CylinderGeometry(0.07, 0.07, top + 3, 8), lambert('#fff'), 0, (top - 3) / 2, k * W2, g);
   mesh(new THREE.BoxGeometry(0.12, 0.92, W2 * 2 + 0.3), lambert(color), 0.07, top, 0, g);
   const face = mesh(new THREE.PlaneGeometry(W2 * 2 + 0.3, 0.92), new THREE.MeshBasicMaterial({ map: textTexture([{ text: t.name, size: 118, y: 0.53 }], { w: 640, h: 155, bg: color, fg: i % 3 === 2 ? '#3a2500' : '#fff' }) }), 0, top, 0, g);
   face.rotation.y = -Math.PI / 2;
-  mainOnly(g); world.add(g);
+  mainOnly(g); world.add(g); gates.push({ g, from: g.position.clone(), turn: g.rotation.y, to: V3(lerp(1.5, N - 2.5, tech.length > 1 ? i / (tech.length - 1) : 0.5), 9.9).setY(-1.15) });
 });
 
 // the runner: a small shiba. Layer 1 = seen from the air, layer 2 = own paws in first person
 const TAN = lambert('#e8953c'), CREAM = lambert('#fff3dc'), DARK = lambert('#3a2a20'), RED = lambert('#e23d3d');
 const dog = new THREE.Group(); world.add(dog);
-const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
 mesh(box(0.62, 0.32, 0.32), TAN, 0, 0.42, 0, dog);
 mesh(box(0.5, 0.1, 0.28), CREAM, 0, 0.25, 0, dog);
 mesh(box(0.08, 0.34, 0.34), RED, 0.3, 0.5, 0, dog);
@@ -393,6 +474,69 @@ const trail = new THREE.Mesh(trailGeo, new THREE.MeshBasicMaterial({ color: '#ff
 trail.layers.set(1); trail.frustumCulled = false; world.add(trail);
 const trailLen = (() => { const l = [0]; for (let i = 1; i < pts.length; i++) l.push(l[i - 1] + pts[i].distanceTo(pts[i - 1])); return l; })();
 
+// flames on the paws and around the dog during the longest streak
+const FIRE = ['#ff5a1f', '#ff9a1f', '#ffd83d'].map(c => new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: 0.9 }));
+const flames = [];
+const addFlames = (parent, n, place, layer) => { for (let i = 0; i < n; i++) { const m = new THREE.Mesh(new THREE.ConeGeometry(0.5, 1, 5).translate(0, 0.5, 0), FIRE[i % 3]); place(m, i); m.userData = { i, s: m.scale.clone() }; m.layers.set(layer); parent.add(m); flames.push(m); } };
+paw.forEach(g => addFlames(g, 7, (m, i) => { const a = i / 7 * 6.28; m.position.set(Math.cos(a) * 0.06, Math.sin(a) * 0.05, 0.06 + (i % 3) * 0.06); m.rotation.set(1.25, 0, Math.cos(a) * -0.3); m.scale.set(0.06, 0.24, 0.06); }, 2));
+addFlames(dog, 9, (m, i) => { m.position.set(-0.45 + (i % 3) * 0.25, 0.3 + (i % 2) * 0.2, (Math.floor(i / 3) - 1) * 0.2); m.rotation.z = 1.1; m.scale.set(0.24, 0.85, 0.24); }, 1);
+
+// gulls flying alongside
+const gulls = Array.from({ length: 5 }, (_, i) => {
+  const g = new THREE.Group(), w = [-1, 1].map(k => { const a = new THREE.Group(); g.add(a); const m = mesh(new THREE.BoxGeometry(0.16, 0.025, 0.46), SNOW, 0, 0, k * 0.24, a); m.castShadow = false; a.userData.k = k; return a; });
+  mesh(new THREE.ConeGeometry(0.07, 0.44, 6).rotateZ(-Math.PI / 2), SNOW, 0, 0, 0, g); mesh(new THREE.ConeGeometry(0.03, 0.12, 5).rotateZ(-Math.PI / 2), lambert('#ffa62b'), 0.27, 0, 0, g);
+  g.userData = { w, i }; g.traverse(o => { o.layers.set(3); o.castShadow = false; }); world.add(g); return g;
+});
+
+// life at sea: a breaching whale and two yachts
+const seaMesh = (geo, mat, x, y, z, g) => { const m = mesh(geo, mat, x, y, z, g); m.castShadow = false; return m; };
+const whale = new THREE.Group(); scene.add(whale); {
+  const skin = lambert('#33527d'), belly = lambert('#e8f1f5');
+  seaMesh(new THREE.SphereGeometry(1, 18, 12), skin, 0, 0, 0, whale).scale.set(2.5, 0.95, 1); seaMesh(new THREE.SphereGeometry(1, 18, 12), belly, 0.25, -0.16, 0, whale).scale.set(2.15, 0.86, 0.92);
+  seaMesh(new THREE.ConeGeometry(0.5, 1.9, 8).rotateZ(Math.PI / 2), skin, -2.7, 0.15, 0, whale);
+  for (const k of [-1, 1]) { const f = seaMesh(new THREE.SphereGeometry(0.6, 10, 6), skin, -3.6, 0.3, k * 0.55, whale); f.scale.set(0.75, 0.16, 1.2); const p = seaMesh(new THREE.SphereGeometry(0.5, 10, 6), skin, 0.9, -0.5, k * 1.1, whale); p.scale.set(0.6, 0.16, 1.5); seaMesh(ball, DARK, 1.75, 0.12, k * 0.67, whale).scale.setScalar(0.1); }
+  whale.scale.setScalar(MOBILE ? 1.15 : 1);
+}
+const splash = Array.from({ length: 26 }, (_, i) => { const m = new THREE.Mesh(ball, new THREE.MeshBasicMaterial({ color: '#eefaff' })); m.userData = { a: i * 2.4, v: 1.5 + rnd() * 2.5, k: 0.14 + rnd() * 0.2 }; scene.add(m); return m; });
+const WHALE = MOBILE ? V3(-13, 17) : V3(-13, 15.5);
+function V3(x, z) { return new THREE.Vector3(x, -0.9, z); }
+function sealife(t) {
+  const d = 1.5, u = (t - 0.05) / d, up = u > 0 && u < 1, dx = lerp(-4, 4, u);
+  whale.visible = up; whale.position.set(WHALE.x + dx, WHALE.y - 1.6 + Math.sin(clamp(u) * Math.PI) * 5.4, WHALE.z); whale.rotation.z = Math.cos(clamp(u) * Math.PI) * 0.95;
+  splash.forEach((m, i) => { const first = i < 13, q = (t - (first ? 0.16 : 1.28)) / 0.75; m.visible = q > 0 && q < 1 && t < T.run; const { a, v, k } = m.userData; m.position.set(WHALE.x + (first ? -3.2 : 3.2) + Math.cos(a) * v * q, WHALE.y + v * 2.4 * q * (1 - q), WHALE.z + Math.sin(a) * v * q); m.scale.setScalar(k * (1 - q * 0.6)); });
+}
+const yachts = [[17, -15], [-24, -13]].map(([x, z], i) => {
+  const g = new THREE.Group(); scene.add(g); g.position.set(x, -0.8, z); g.rotation.y = (MOBILE ? -1 : -0.6) + i * 0.3;
+  seaMesh(new THREE.CylinderGeometry(0.62, 0.34, 0.5, 8).scale(2.2, 1, 1), lambert(['#2f6fd0', '#d9483b'][i]), 0, 0.2, 0, g); seaMesh(new THREE.CylinderGeometry(0.04, 0.04, 3.4, 5), BARK, 0, 2, 0, g);
+  const sh = new THREE.Shape([new THREE.Vector2(0.08, 0.7), new THREE.Vector2(1.45, 0.7), new THREE.Vector2(0.08, 3.5)]), s2 = new THREE.Shape([new THREE.Vector2(-0.08, 0.7), new THREE.Vector2(-1.05, 0.7), new THREE.Vector2(-0.08, 3)]);
+  seaMesh(new THREE.ShapeGeometry(sh), lambert('#fff', { side: THREE.DoubleSide, emissive: '#fff', emissiveIntensity: 0.15 }), 0, 0, 0, g); seaMesh(new THREE.ShapeGeometry(s2), lambert(['#ff6b5a', '#ffc53d'][i], { side: THREE.DoubleSide }), 0, 0, 0, g); return g;
+});
+
+// fireworks: a July festival beside the route, and the finale over the island
+const SPARKS = 84, bursts = [];
+const spark = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 0), new THREE.MeshBasicMaterial({ fog: false }), SPARKS * 18); spark.frustumCulled = false; for (let i = 0; i < spark.count; i++) spark.setColorAt(i, col.set('#fff')); spark.layers.set(3); world.add(spark);
+const shell = Array.from({ length: SPARKS }, (_, i) => { const y = 1 - 2 * (i + 0.5) / SPARKS, a = i * 2.39996, q = Math.sqrt(1 - y * y); return new THREE.Vector3(Math.cos(a) * q, y, Math.sin(a) * q); });
+function planFireworks() {
+  const C = ['#ff5a5a', '#ffd83d', '#5ad1ff', '#ff8ad4', '#8dff8a', '#ffffff'];
+  for (let x = 2, k = 0; x < N && k < 4; x++) if (Math.floor(monthAt(x)) === 6) { bursts.push({ t: timeAt(Math.max(S0, x - 11)), x: x + 2, y: 8 + (k % 2) * 2, z: k % 2 ? 11 : -6, r: 3.6, c: C[k], life: 1.2 }); k++; }
+  const L = T.launch, far = N - 2;
+  [[0.05, far + 9, 11, 1, 5], [0.28, far + 7, 9, 10, 5], [0.5, far + 2, 13, -6, 6], [0.72, 44, 12, 7, 5.5], [0.95, 36, 14, -6, 6.5], [1.15, 47, 15, 2, 7], [1.35, 26, 12, -7, 6], [1.45, 38, 13, -9, 5.5], [1.58, 15, 12, -9, 6], [1.7, 50, 14, -8, 7], [1.82, 30, 15, -10, 7.5], [1.95, 42, 13, -11, 6]].forEach(([d, x, y, z, r], i) => bursts.push({ t: L + d, x, y, z, r, c: C[i % 6], c2: C[(i + 1) % 6], life: 1.3 }));
+}
+const HIDE = new THREE.Matrix4().makeScale(0, 0, 0);
+function fireworks(t) {
+  bursts.forEach((b, j) => {
+    const q = (t - b.t) / b.life, on = q > 0 && q < 1, e = 1 - Math.exp(-4.2 * q), size = 0.02 * b.r * (1 - q * q) + 0.02;
+    for (let i = 0; i < SPARKS; i++) {
+      const n = j * SPARKS + i; if (!on) { spark.setMatrixAt(n, HIDE); continue; }
+      const d = shell[i], k = b.r * e * (i % 3 ? 1 : 0.62); dummy.position.set(b.x + d.x * k, b.y + d.y * k - q * q * 1.6, b.z + d.z * k); dummy.scale.setScalar(size); dummy.rotation.set(0, 0, 0); dummy.updateMatrix();
+      spark.setMatrixAt(n, dummy.matrix); spark.setColorAt(n, col.set(i % 3 ? b.c : b.c2 ?? '#fff').lerp(WHITE, 0.45 * (1 - clamp(q * 5))));
+    }
+  });
+  for (let n = bursts.length * SPARKS; n < spark.count; n++) spark.setMatrixAt(n, HIDE);
+  spark.instanceMatrix.needsUpdate = true; if (spark.instanceColor) spark.instanceColor.needsUpdate = true;
+}
+const WHITE = new THREE.Color('#fff');
+
 // ---------- cameras ----------
 const cam = new THREE.PerspectiveCamera(60, W / H, 0.05, 900);
 const strip = new THREE.PerspectiveCamera(10, W / STRIP, 1, 900); strip.layers.enable(1);
@@ -406,16 +550,26 @@ const hermite = (a, va, b, vb, t) => {
   const t2 = t * t, t3 = t2 * t;
   return a.clone().multiplyScalar(2 * t3 - 3 * t2 + 1).addScaledVector(va, t3 - 2 * t2 + t).addScaledVector(b, -2 * t3 + 3 * t2).addScaledVector(vb, t3 - t2);
 };
-const progress = t => { // eased start, then steadily faster
-  const u = clamp((t - T.run) / (T.launch - T.run));
-  return lerp(S0, S1, lerp(u, u * u, 0.12));
-};
+// Speed along the route: builds up over the year, faster on the streak, slow motion over the best day.
+const bestAt = clamp(peak.x, 0, S1);
+const clock = [0];
+for (let i = 1; i < M; i++) {
+  const x = S0 + (i - 0.5) * STEP, u = i / M;
+  clock.push(clock[i - 1] + STEP / ((1 + 0.3 * u) * (1 + 0.3 * inStreak(x)) * (1 - 0.87 * Math.exp(-(((x - bestAt) / 0.6) ** 2)))));
+}
+const timeAt = x => lerp(T.run, T.launch, at(clock, x) / clock[M - 1]);
+function progress(t) {
+  const c = clamp((t - T.run) / (T.launch - T.run)) * clock[M - 1]; let a = 0, b = M - 1;
+  while (b - a > 1) { const m = (a + b) >> 1; if (clock[m] <= c) a = m; else b = m; }
+  return S0 + (a + (c - clock[a]) / (clock[b] - clock[a])) * STEP;
+}
+planFireworks();
 const stride = t => progress(t) * 2.1;
 function aerial(t) {
   const u = t > T.launch ? t - T.end : t; // continuous across the loop point
-  const a = -0.62 + u * 0.05, r = 60;
-  const pos = V(Math.sin(a) * r, 31, Math.cos(a) * r);
-  return { pos, quat: look(pos, V(-1.5, -0.5, 0)), fov: 34 };
+  const a = (MOBILE ? -1.02 : -0.62) + u * 0.05, r = MOBILE ? 58 : 53;
+  const pos = V(Math.sin(a) * r, MOBILE ? 50 : 43, Math.cos(a) * r);
+  return { pos, quat: look(pos, MOBILE ? V(-6, -1, 0) : V(-1.5, -0.5, 0)), fov: MOBILE ? 50 : 34 };
 }
 function runner(t) {
   const s = progress(t), y = at(eyeLine, s), z = at(lane, s);
@@ -424,7 +578,7 @@ function runner(t) {
   const quat = look(pos, tgt);
   const turn = at(lane, s + 0.6) - at(lane, s - 0.6);
   quat.multiply(new THREE.Quaternion().setFromAxisAngle(V(0, 0, 1), -turn * 0.16));
-  return { pos, quat, fov: 92 };
+  return { pos, quat, fov: 92 + 9 * inStreak(s) * smooth(T.run, T.run + 0.5, t) };
 }
 const tilt = a => new THREE.Quaternion().setFromAxisAngle(V(1, 0, 0), a);
 const vel = (f, t, d = 0.02) => f(t + d).pos.sub(f(t - d).pos).divideScalar(2 * d);
@@ -443,6 +597,9 @@ function pose(t) {
 }
 
 // ---------- drawing ----------
+// 1 from the air, 0 on the ground. Scenery parks around the field so nothing stands in front of the grass.
+const airyAt = t => (t < T.run ? 1 - smooth(T.dive - 0.1, T.run - 0.15, t) : smooth(T.launch + 0.25, T.land - 0.1, t));
+const ease = (v, i, n) => smooth(0, 1, clamp(v * 1.5 - (i / n) * 0.5)); // staggered
 const stripAmt = t => smooth(T.run - 0.55, T.run - 0.05, t) * (1 - smooth(T.launch, T.launch + 0.4, t));
 function update(t) {
   const s = progress(t), running = t >= T.run && t < T.launch;
@@ -451,15 +608,28 @@ function update(t) {
   const len = lerp(trailLen[j], trailLen[j + 1], clamp(i - j)) / trailLen.at(-1);
   trail.visible = t > T.run && fade > 0; trail.material.opacity = fade;
   trailGeo.setDrawRange(0, Math.floor(len * TUBE) * 36);
+  const airy = airyAt(t), lift = stretch(airy, t); trail.scale.y = lift; flag.position.y = peak.h * lift;
+  for (const [o, k] of frontRow) o.scale.setScalar(k * lerp(1, 0.5, airy));
+  gates.forEach(({ g, from, turn, to }, i) => { const e = ease(airy, i, gates.length); g.position.lerpVectors(from, to, e); g.position.y += Math.sin(e * Math.PI) * 4; g.rotation.y = lerp(turn, Math.PI / 2 + (MOBILE ? -0.75 : -0.35), e); g.scale.setScalar(lerp(1, 1.12, e)); });
   const ph = stride(t) * Math.PI;
   dog.visible = true;
-  dog.position.set(s, at(eyeLine, s) + Math.abs(Math.sin(ph / 2)) * 0.15, at(lane, s));
+  dog.position.set(s, at(eyeLine, s) * lift + Math.abs(Math.sin(ph / 2)) * 0.15, at(lane, s));
   dog.rotation.set(0, -Math.atan2(at(lane, s + 0.3) - at(lane, s - 0.3), 0.6), running ? Math.atan2(at(eyeLine, s + 0.4) - at(eyeLine, s - 0.4), 1.2) : 0, 'YXZ');
   legs.forEach((g, n) => { g.rotation.z = running ? Math.sin(ph + (n < 2 ? 0 : Math.PI) + (n % 2) * 0.5) * 0.9 : 0; });
-  weather(t); light(t, s);
+  weather(t); light(t, s); sealife(t); fireworks(t);
+  const fire = running ? inStreak(s) : 0;
+  for (const m of flames) { m.visible = fire > 0.02; const k = m.userData.s, q = 0.75 + 0.35 * Math.sin(t * 37 + m.userData.i * 2.1); m.scale.set(k.x * fire, k.y * fire * q, k.z * fire); }
+  yachts.forEach((g, i) => { const a = 2 * Math.PI * (t / T.end) + i * 2; g.position.y = -0.8 + Math.sin(a * 4) * 0.08; g.rotation.z = Math.sin(a * 3) * 0.07; });
+  for (const g of gulls) {
+    const { i, w } = g.userData, side = i % 2 ? 1 : -1, q = t * 9 + i * 1.7;
+    g.visible = running; g.position.set(s + 4.2 + i * 0.9 + Math.sin(t * 1.3 + i) * 0.7, at(gaze, s + 4) + 2.5 + (i % 3) * 0.45 + Math.sin(t * 2 + i * 2) * 0.2, at(lane, s + 3) + side * (2.7 + i * 0.35));
+    for (const a of w) a.rotation.x = a.userData.k * Math.sin(q) * -0.65;
+  }
   for (const b of balloons) { // whole number of bobs per loop, so the seam stays invisible
     const { x, y, z, i, r, sign } = b.userData;
-    b.position.set(x, y + Math.sin((t / T.end * 3 + i * 0.37) * 2 * Math.PI) * 0.22, z);
+    const e = ease(airy, i, balloons.length);
+    b.position.set(lerp(x, lerp(MOBILE ? 10 : 2, N + 1, (i + 0.5) / balloons.length), e), lerp(y, r * 1.3 + 1.6, e) + Math.sin((t / T.end * 3 + i * 0.37) * 2 * Math.PI) * 0.22, lerp(z, (MOBILE ? -7.5 : -9.5) - r, e));
+    sign.scale.set(sign.userData.w * (1 + 0.55 * e), sign.userData.w * (1 + 0.55 * e) * 168 / 384, 1);
     sign.position.copy(cam.position).sub(world.position).sub(b.position).normalize().multiplyScalar(r * 1.38); // float in front of the envelope
   }
   const p = cloth.geometry.attributes.position, w = 2 * Math.PI / T.end;
@@ -503,50 +673,66 @@ const gl = renderer.getContext();
 const buf = new Uint8Array(W * H * 4), sum = new Uint32Array(W * H * 4), img = new ImageData(W, H);
 const MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
 
-function label(text, x, y, size, align) {
-  g2.font = `800 ${size}px "M PLUS Rounded 1c", sans-serif`; g2.textAlign = align; g2.lineJoin = 'round';
-  g2.strokeStyle = 'rgba(12,58,84,.85)'; g2.lineWidth = size * 0.2; g2.strokeText(text, x, y);
-  g2.fillStyle = '#fff'; g2.fillText(text, x, y);
+const PAD = MOBILE ? 20 : 28, BIG = MOBILE ? 50 : 46, SMALL = MOBILE ? 23 : 19;
+function label(text, x, y, size, align, fill = '#fff') {
+  g2.font = `800 ${size}px ${FONT}`; g2.textAlign = align; g2.lineJoin = 'round';
+  g2.strokeStyle = 'rgba(12,42,74,.88)'; g2.lineWidth = size * 0.2; g2.strokeText(text, x, y);
+  g2.fillStyle = fill; g2.fillText(text, x, y);
 }
 function legend() {
-  const top = languages.slice(0, 6), w = 372, x = W - 28 - w, y = H - 138;
-  label('languages', W - 28, y - 14, 19, 'right');
-  g2.fillStyle = 'rgba(12,58,84,.85)'; g2.beginPath(); g2.roundRect(x - 3, y - 3, w + 6, 20, 10); g2.fill();
+  const size = MOBILE ? 23 : 18, w = MOBILE ? W - PAD * 2 : 372, x = W - PAD - w, rowH = MOBILE ? 33 : 29, y = H - (MOBILE ? 138 : 138), colW = w / 2 + (MOBILE ? 8 : 8);
+  label('languages', MOBILE ? PAD : W - PAD, y - 14, SMALL, MOBILE ? 'left' : 'right');
+  g2.fillStyle = 'rgba(12,42,74,.88)'; g2.beginPath(); g2.roundRect(x - 3, y - 3, w + 6, 20, 10); g2.fill();
   g2.save(); g2.beginPath(); g2.roundRect(x, y, w, 14, 7); g2.clip();
   g2.fillStyle = '#dfe9ee'; g2.fillRect(x, y, w, 14);
   let a = x; for (const l of stack.languages) { g2.fillStyle = l.color; g2.fillRect(a, y, l.share * w + 0.5, 14); a += l.share * w; }
   g2.restore();
-  label('built with', 28, 42, 19, 'left');
-  g2.font = `800 18px ${FONT}`; let tx = 28, ty = 70;
-  for (const { name } of stack.tech.slice(0, 18)) {
-    const tw = g2.measureText(name).width;
-    if (tx + tw > 590) { tx = 28; ty += 27; }
-    if (ty > 124) break; // three rows, clear of the balloons
-    label(name, tx, ty, 18, 'left'); tx += tw + 20;
-  }
-  top.forEach((l, i) => {
-    const cx = x + (i % 2) * 194, cy = y + 46 + Math.floor(i / 2) * 29;
-    g2.fillStyle = '#fff'; g2.beginPath(); g2.arc(cx + 8, cy - 6, 8, 0, 7); g2.fill();
-    g2.fillStyle = l.color; g2.beginPath(); g2.arc(cx + 8, cy - 6, 5.5, 0, 7); g2.fill();
-    label(l.name, cx + 23, cy, 18, 'left'); label(pct(l.share), cx + 178, cy, 18, 'right');
+  languages.slice(0, 6).forEach((l, i) => {
+    const cx = x + (i % 2) * colW, cy = y + 46 + Math.floor(i / 2) * rowH, mid = cy - size * 0.34;
+    g2.fillStyle = '#fff'; g2.beginPath(); g2.arc(cx + 8, mid, 8, 0, 7); g2.fill();
+    g2.fillStyle = l.color; g2.beginPath(); g2.arc(cx + 8, mid, 5.5, 0, 7); g2.fill();
+    label(l.name, cx + 23, cy, size, 'left'); label(pct(l.share), cx + colW - 16, cy, size, 'right');
   });
+  const top = MOBILE ? 36 : 42, limit = MOBILE ? 300 : 410, step = MOBILE ? 27 : 27, small = MOBILE ? 20 : size;
+  label('built with', PAD, top, SMALL, 'left');
+  let tx = PAD, ty = top + step + 1, rows = 1;
+  for (const { name } of stack.tech) {
+    g2.font = `800 ${small}px ${FONT}`; const tw = g2.measureText(name).width;
+    if (tx + tw > limit) { tx = PAD; ty += step; if (++rows > 3) break; } // three rows, clear of the balloons
+    label(name, tx, ty, small, 'left'); tx += tw + (MOBILE ? 14 : 20);
+  }
 }
+const bestTime = timeAt(bestAt), peakDate = `${MONTHS[+peak.date.slice(5, 7) - 1]} ${+peak.date.slice(8)}`;
+const pop = (t, t0) => { const q = (t - t0) / 0.3; return q <= 0 ? 0 : q < 1 ? 1 + 0.45 * Math.sin(q * Math.PI) * (1 - q * 0.4) - (1 - q) ** 3 : 1; };
 function hud(t, sh) {
-  const s = clamp(progress(t) / (N - 1)) * N, i = Math.min(N - 1, Math.floor(s)), f = s - i;
+  const s = clamp(progress(t) / (N - 1)) * N, i = Math.min(N - 1, Math.floor(s)), f = s - i, running = t >= T.run && t < T.launch;
   const ran = t < T.run ? 1 - smooth(T.dive, T.dive + 0.25, t) : 1; // total is hidden during the dive, then counts up
-  const total = t < T.run ? cal.totalContributions : t >= T.launch ? cal.totalContributions : Math.round(lerp(i ? weekTotals[i - 1] : 0, weekTotals[i], f));
-  g2.globalAlpha = t < T.run ? ran : smooth(T.land - 0.5, T.land, t);
+  const total = running ? Math.round(lerp(i ? weekTotals[i - 1] : 0, weekTotals[i], f)) : cal.totalContributions;
+  g2.globalAlpha = t < T.run ? ran : smooth(T.land - 0.1, T.land + 0.4, t);
   if (g2.globalAlpha) legend();
   g2.globalAlpha = ran;
-  label(total.toLocaleString('en-US'), W - 28, 58, 46, 'right');
-  label('contributions', W - 28, 84, 19, 'right');
+  const bump = t >= T.launch ? 1 + 0.55 * Math.sin(clamp((t - T.launch) / 0.9) * Math.PI) : 1;
+  label(total.toLocaleString('en-US'), W - PAD, PAD + BIG * 0.66 * bump, BIG * bump, 'right', bump > 1.02 ? '#ffe27a' : '#fff');
+  label('contributions', W - PAD, PAD + BIG * 0.66 * bump + SMALL * 1.38, SMALL, 'right');
   g2.globalAlpha = smooth(T.run - 0.2, T.run + 0.1, t) * (1 - smooth(T.launch, T.launch + 0.3, t));
   if (g2.globalAlpha) {
-    const d = cal.weeks[i].contributionDays[0].date;
-    label(MONTHS[+d.slice(5, 7) - 1], 28, 58, 46, 'left'); label(d.slice(0, 4), 28, 84, 19, 'left');
+    const d = cal.weeks[i].contributionDays[0].date, y = PAD + BIG * 0.66;
+    label(MONTHS[+d.slice(5, 7) - 1], PAD, y, BIG, 'left'); label(d.slice(0, 4), PAD, y + SMALL * 1.38, SMALL, 'left');
+    g2.globalAlpha *= inStreak(progress(t)); if (g2.globalAlpha) label(`${streak.days}-day streak`, PAD, y + SMALL * 2.85, SMALL * 1.15, 'left', '#ffb03d');
+  }
+  const k = pop(t, bestTime - 0.45), out2 = 1 - smooth(Math.min(bestTime + 0.45, T.launch - 0.1), Math.min(bestTime + 0.7, T.launch + 0.12), t);
+  if (k && out2 && peak.n) {
+    g2.globalAlpha = out2; g2.save(); g2.translate(W / 2, MOBILE ? 235 : 150); g2.scale(k, k);
+    label(`BEST DAY  ${peakDate}`, 0, 0, MOBILE ? 32 : 30, 'center', '#ffe27a'); label(String(peak.n), 0, MOBILE ? 92 : 88, MOBILE ? 100 : 94, 'center'); g2.restore();
   }
   g2.globalAlpha = 1;
   if (sh > 2) { g2.fillStyle = '#fff'; g2.fillRect(0, H - sh - 2, W, 4); }
+}
+const glowC = document.createElement('canvas'); glowC.width = W / 2; glowC.height = H / 2;
+function bloom(night) { // lights bleed a little after dark
+  if (night < 0.02) return;
+  const g = glowC.getContext('2d'); g.filter = 'brightness(.62) contrast(3.2) blur(5px)'; g.drawImage(out, 0, 0, W / 2, H / 2);
+  g2.save(); g2.globalCompositeOperation = 'lighter'; g2.globalAlpha = 0.5 * night; g2.drawImage(glowC, 0, 0, W, H); g2.restore();
 }
 
 // Averages sub-frames over an open shutter: real motion blur plus anti-aliasing.
@@ -561,7 +747,7 @@ window.renderAt = (t, dt = 0, n = 14) => {
   }
   for (let y = 0; y < H; y++) for (let x = 0, a = (H - 1 - y) * W * 4, b = y * W * 4; x < W * 4; x++) img.data[b + x] = sum[a + x] / n;
   for (let j = 3; j < img.data.length; j += 4) img.data[j] = 255;
-  g2.putImageData(img, 0, 0); hud(t, sh);
+  g2.putImageData(img, 0, 0); bloom(dayPhase(t).night); hud(t, sh);
 };
 window.frame = (...a) => { window.renderAt(...a); return out.toDataURL('image/png').slice(22); };
 window.duration = T.end;
