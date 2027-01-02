@@ -17,6 +17,24 @@ if (!QUALITY[variant]) throw new Error(`unknown variant ${variant}`);
 const FRAMES = join(DIST, `frames-${variant}`), suffix = variant === 'desktop' ? '' : `-${variant}`;
 await mkdir(FRAMES, { recursive: true });
 
+// The graph shown on the profile itself. A token only counts what it may see (organisations behind SSO
+// go missing), so the API total can be lower than what visitors read on the page.
+async function publicCalendar(user) {
+  const res = await fetch(`https://github.com/users/${encodeURIComponent(user)}/contributions`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const html = await res.text(), counts = new Map(), weeks = [];
+  for (const [, id, text] of html.matchAll(/<tool-tip[^>]*\bfor="([^"]+)"[^>]*>([^<]*)</g)) counts.set(id, text.trim());
+  const days = [...html.matchAll(/<td[^>]*\bdata-date="[^>]*>/g)].map(([tag]) => {
+    const date = /data-date="([\d-]+)"/.exec(tag)[1], text = counts.get(/\bid="([^"]+)"/.exec(tag)?.[1]) ?? '';
+    const n = /^No contributions/.test(text) ? 0 : parseInt(text.replace(/,/g, ''), 10);
+    if (Number.isNaN(n)) throw new Error(`no count for ${date}`);
+    return { date, weekday: new Date(`${date}T00:00:00Z`).getUTCDay(), contributionCount: n };
+  }).sort((a, b) => a.date.localeCompare(b.date));
+  if (days.length < 360) throw new Error(`only ${days.length} days`);
+  for (const d of days) { if (d.weekday === 0 || !weeks.length) weeks.push({ contributionDays: [] }); weeks.at(-1).contributionDays.push(d); }
+  return { totalContributions: days.reduce((s, d) => s + d.contributionCount, 0), weeks };
+}
+
 async function fetchData() {
   const { GITHUB_TOKEN, GITHUB_USER } = process.env;
   if (!GITHUB_TOKEN || !GITHUB_USER) throw new Error('GITHUB_TOKEN and GITHUB_USER are required');
@@ -34,7 +52,9 @@ async function fetchData() {
     gql('query($u:String!){user(login:$u){contributionsCollection{contributionCalendar{totalContributions weeks{contributionDays{date weekday contributionCount contributionLevel}}}}}}', { u: GITHUB_USER }),
     fetchStack(gql, GITHUB_USER),
   ]);
-  const calendar = user.contributionsCollection.contributionCalendar;
+  const api = user.contributionsCollection.contributionCalendar;
+  const calendar = await publicCalendar(GITHUB_USER).catch(e => { console.warn(`::warning::public graph unavailable (${e.message}); using the API`); return api; });
+  console.log(`${calendar.totalContributions} contributions over ${calendar.weeks.length} weeks (API sees ${api.totalContributions})`);
   console.log(`${stack.repositories} repositories; ${stack.languages.slice(0, 8).map(l => `${l.name} ${(l.share * 100).toFixed(1)}%`).join(', ')}; ${stack.tech.map(t => t.name).join(', ')}`);
   await writeFile(join(DIST, 'calendar.json'), JSON.stringify(calendar));
   await writeFile(join(DIST, 'stack.json'), JSON.stringify(stack));
